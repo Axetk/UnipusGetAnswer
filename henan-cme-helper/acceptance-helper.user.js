@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         医学类继续教育学习平台(已支持华医网,举名教育，河南省继续医学教育学习平台)[AI答题][一键启动][最小化运行]
 // @namespace    my-study-site-controlled-payment-acceptance
-// @version      5.5.56.1094
+// @version      5.5.56.1096
 // @updateURL    https://api.axetk.icu/payment-test/portal/acceptance-helper.user.js
 // @downloadURL  https://api.axetk.icu/payment-test/portal/acceptance-helper.user.js
 // @description  当前支持华医网，举名教育，河南省继续医学教育学习平台，视频+考试，脚本一键启动、全自动运行、可最小化运行不会中断；不占网速、不费流量，开热点也能用
@@ -41,6 +41,98 @@
 // RTC依据本机对照结果保留；长期运行仍需实际验证，无法阻止系统睡眠。
 
 (() => {
+// Keep diagnostic controls independent of the optional billing UI.
+function diagnosticText(value) {
+  return String(value ?? '')
+    .replace(/(?:https?|chrome-extension):\/\/[^\s"'<>]+/gi, '[链接已隐藏]')
+    .replace(/(?:[0-9a-f]{4}-){9}[0-9a-f]{4}/gi, '[Token已隐藏]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(authorization|cookie|licenseKey|token|accessToken|refreshToken|password|memberId|coursesId|requestId)\s*[:=]\s*([^\s,;]+)/gi, '$1=[redacted]');
+}
+
+function diagnosticJSON(data, origin) {
+  return JSON.stringify(data, (key, value) => {
+    if (key === 'origin' && value === origin) return value;
+    if (key === 'requestId' && Number.isSafeInteger(value)) return value;
+    if (/^(authorization|cookie|licenseKey|password|token|accessToken|refreshToken|memberId|coursesId|requestId)$/i.test(key)) return '[redacted]';
+    return typeof value === 'string' ? diagnosticText(value) : value;
+  }, 2);
+}
+
+function diagnosticMedia(video) {
+  return video ? { readyState: video.readyState, networkState: video.networkState, paused: video.paused,
+    ended: video.ended, currentTime: video.currentTime, duration: video.duration, errorCode: video.error?.code || null } : null;
+}
+
+function recordDiagnosticStatus(records, message) {
+  const status = diagnosticText(message).split('\n', 1)[0].replace(/^(正在进入(?:考核|未完成课程))：.*/, '$1').slice(0, 120);
+  if (!status || records.at(-1)?.status === status) return;
+  records.push({ time: new Date().toISOString(), status });
+  if (records.length > 50) records.shift();
+}
+
+function createDiagnosticExporter(w, active, report) {
+  const d = w.document;
+  let notice, timer;
+  function showNotice(text) {
+    const head = d.querySelector('#course-helper-dock .helper-head');
+    if (!head) return;
+    w.clearTimeout(timer);
+    notice?.remove();
+    notice = d.createElement('div');
+    notice.setAttribute('role', 'status');
+    notice.style.cssText = 'padding:0 9px 6px;font-size:12px;line-height:1.5;color:#344968';
+    notice.textContent = text;
+    head.after(notice);
+    timer = w.setTimeout(() => notice.remove(), 4000);
+  }
+  function download(event) {
+    if (!event.isTrusted) return;
+    if (event.type === 'keydown' && (event.repeat || !event.ctrlKey || !event.altKey || event.shiftKey ||
+        event.metaKey || (event.code !== 'KeyL' && String(event.key).toLowerCase() !== 'l'))) return;
+    if (!active()) return;
+    let url, link;
+    try {
+      const { filename, data } = report();
+      const type = filename.endsWith('.json') ? 'application/json' : 'text/plain;charset=utf-8';
+      url = w.URL.createObjectURL(new Blob([diagnosticJSON(data, w.location.origin)], { type }));
+      link = d.createElement('a');
+      link.hidden = true;
+      link.href = url;
+      link.download = filename;
+      d.body.appendChild(link);
+      link.click();
+      w.setTimeout(() => w.URL.revokeObjectURL(url), 10000);
+      event.preventDefault();
+      showNotice('已发起下载，请查看浏览器下载列表。');
+    } catch {
+      if (url) w.URL.revokeObjectURL(url);
+      showNotice('日志导出失败，请检查下载权限后重试。');
+    } finally { link?.remove(); }
+  }
+  d.addEventListener('keydown', download, true);
+  return {
+    mount(dock) {
+      const button = d.createElement('button');
+      button.type = 'button';
+      button.setAttribute('data-export-diagnostic', '');
+      button.setAttribute('aria-label', '导出脱敏诊断日志');
+      button.setAttribute('aria-keyshortcuts', 'Control+Alt+L');
+      button.title = '导出脱敏诊断日志（Ctrl+Alt+L）';
+      button.textContent = '导出日志';
+      button.style.cssText = 'margin-left:auto;padding:4px 6px;white-space:nowrap;font-size:11px;background:#eef3fb;color:#31568e;border:0;border-radius:8px';
+      button.addEventListener('click', download);
+      dock.querySelector('.helper-head').style.columnGap = '4px';
+      dock.querySelector('.helper-title').style.cssText = 'overflow:hidden;text-overflow:ellipsis';
+      dock.querySelector('[data-dock-toggle]').before(button);
+    },
+    destroy() {
+      d.removeEventListener('keydown', download, true);
+      w.clearTimeout(timer);
+      notice?.remove();
+    }
+  };
+}
 function createUserscriptBillingFetch(gmRequest) {
   return function userscriptBillingFetch(url, options = {}) {
     return new Promise((resolve, reject) => {
@@ -191,7 +283,7 @@ function tokenBalanceTransport(fetcher, fallbackFetcher = null) {
 
 function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLicenseFormat, billingFetch) {
   const d = w.document;
-  const huayiHelperView = {"version":"5.5.56.1094","courseStatusStyle":{"position":"fixed","right":"22px","top":"50%","transform":"translateY(-50%)","zIndex":"2147483647","minWidth":"205px","maxWidth":"360px","padding":"14px 16px","border":"0","borderRadius":"10px","color":"#fff","fontSize":"15px","lineHeight":"1.5","fontWeight":"600","whiteSpace":"normal","boxShadow":"0 5px 18px rgba(0,0,0,.25)","cursor":"pointer"},"examStatusStyle":{"position":"fixed","right":"18px","bottom":"18px","zIndex":"2147483647","padding":"10px 14px","color":"#fff","background":"#1677ff","borderRadius":"8px","fontSize":"14px","lineHeight":"1.5","boxShadow":"0 4px 14px rgba(0,0,0,.25)"},"dockStyle":"\n      #course-helper-dock { position:fixed;right:16px;top:72px;width:300px;max-width:calc(100vw - 24px);z-index:2147483647;color:#24334b;background:#f8fafc;border:1px solid #dce4ee;border-radius:18px;box-shadow:0 12px 40px #172b4d24;font:13px/1.6 system-ui,\"Microsoft YaHei\",sans-serif;overflow:hidden;text-align:left;color-scheme:light; }\n      #course-helper-dock, #course-helper-dock * { box-sizing:border-box; }\n      #course-helper-dock[hidden] { display:none!important; }\n      #course-helper-dock .helper-head { display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:#fff;border-bottom:1px solid #e8edf4; }\n      #course-helper-dock .helper-title { font-size:15px;font-weight:750;color:#14253f; }\n      #course-helper-dock .helper-subtitle { font-size:11px;color:#77869b;letter-spacing:.5px; }\n      #course-helper-dock button { font:inherit;cursor:pointer;transition:filter .15s; }\n      #course-helper-dock button:hover { filter:brightness(.95); }\n      #course-helper-dock button:focus-visible, #course-helper-dock input:focus-visible, #course-helper-dock summary:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock [data-dock-toggle] { padding:5px 10px;background:#eef3fb;color:#466080;border:0;border-radius:8px;font-size:12px; }\n      #course-helper-dock .helper-body { padding:12px;max-height:calc(100dvh - 230px);overflow:auto;overscroll-behavior:contain; }\n      #course-helper-dock .helper-body[hidden] { display:none; }\n      #course-helper-dock .helper-status-slot:empty { display:none; }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { content:'运行状态';display:block;font-size:11px;font-weight:650;color:#75839a;margin:0 0 7px 2px; }\n      #course-helper-dock .helper-status { position:static!important;transform:none!important;min-width:0!important;max-width:none!important;width:100%!important;margin:0 0 10px!important;padding:11px 13px!important;box-shadow:none!important;border:0!important;border-radius:10px!important;font-size:12px!important;line-height:1.7!important;white-space:pre-wrap!important;text-align:left!important;overflow-wrap:anywhere; }\n      #course-helper-dock .helper-pause-slot { padding:0 12px 12px;background:#f8fafc; }\n      #course-helper-dock .helper-pause-slot:empty { display:none; }\n      #course-helper-dock .helper-pause { position:static!important;min-width:0!important;width:100%!important;padding:10px 12px!important;border-radius:10px!important;font-size:13px!important;box-shadow:none!important; }\n      #course-helper-dock .helper-billing { position:static!important;width:auto!important;max-height:none!important;overflow:visible!important;background:#fff!important;color:#24334b!important;padding:12px!important;border:1px solid #e3eaf3!important;border-radius:12px!important;font:inherit!important; }\n      #course-helper-dock .helper-billing summary { cursor:pointer;font-weight:700;color:#264772;margin-bottom:10px; }\n      #course-helper-dock .helper-billing label { display:block;font-size:12px;color:#697a92; }\n      #course-helper-dock .helper-billing input { display:block;width:100%!important;margin:5px 0 10px;padding:9px 10px;background:#f8fafc;border:1px solid #dce4ef;border-radius:8px;color:#172b4d;font:inherit; }\n      #course-helper-dock .helper-billing div:has(>button) { display:flex;gap:7px;margin:7px 0; }\n      #course-helper-dock .helper-billing button { flex:1;padding:8px 5px;border:1px solid #dfe7f2;border-radius:8px;background:#f5f8fd;color:#425b7c;font-size:12px; }\n      #course-helper-dock [data-license-inline][hidden] { display:none!important; }\n      #course-helper-dock [data-exam-retry][hidden] { display:none!important; }\n      #course-helper-dock [data-receipt-more][hidden] { display:none!important; }\n      #course-helper-dock .helper-receipt { border-bottom:1px solid #edf0f5;padding:8px 0;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere; }\n      #course-helper-dock [data-receipt-list] { max-height:210px;overflow:auto; }\n      #course-helper-dock [data-billing-detail] { font-size:11px;color:#66758a;margin-top:8px; }\n      #course-helper-dock .helper-billing [data-new] { color:#a66825; }\n      #course-helper-dock .helper-billing button:disabled { opacity:.45;cursor:wait; }\n      #course-helper-dock small { display:block;color:#8995a8;font-size:11px;line-height:1.65;margin-top:10px; }\n      #course-helper-dock [data-billing-status] { background:#f0f5ff;border-radius:8px;padding:10px;margin-top:10px;font-size:12px;color:#416087;line-height:1.7; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;top:12px;width:280px; } #course-helper-dock .helper-body { max-height:calc(100dvh - 160px); } }\n      /* Compact edition: open by default, manual collapse stays respected. */\n      #course-helper-dock { top:auto;bottom:16px;right:12px;width:260px;border-radius:12px;box-shadow:0 4px 18px #172b4d1a; }\n      #course-helper-dock[data-collapsed] { width:180px; }\n      #course-helper-dock .helper-head { padding:7px 9px;gap:7px;min-height:42px;border-bottom:0; }\n      #course-helper-dock .helper-title { font-size:12px;font-weight:650;white-space:nowrap; }\n      #course-helper-dock [data-dock-toggle] { padding:4px 7px;white-space:nowrap;font-size:11px; }\n      #course-helper-dock [data-dock-toggle][data-notice]::after { content:'';display:inline-block;width:5px;height:5px;background:#315fee;border-radius:50%;margin-left:3px;vertical-align:middle; }\n      #course-helper-dock .helper-pause-slot { padding:0;background:none;margin-left:auto; }\n      #course-helper-dock .helper-pause { padding:4px 8px!important;font-size:11px!important;border-radius:6px!important;white-space:nowrap;line-height:1.6!important;font-weight:500!important; }\n      #course-helper-dock .helper-body { padding:0 9px 9px;max-height:min(360px,calc(100dvh - 224px)); }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { display:none; }\n      #course-helper-dock .helper-status { margin:0 0 7px!important;padding:7px 9px!important;font-size:11px!important;line-height:1.5!important;border-radius:7px!important;max-height:100px;overflow:auto; }\n      #course-helper-dock .helper-billing { padding:9px!important;border-radius:8px!important; }\n      #course-helper-dock .helper-billing summary { margin-bottom:6px;font-size:12px; }\n      #course-helper-dock .helper-billing input { padding:6px 8px;margin:4px 0 7px; }\n      #course-helper-dock .helper-billing button { padding:6px 4px; }\n      #course-helper-dock .helper-advanced { margin-top:7px;border-top:1px solid #edf0f5;padding-top:5px; }\n      #course-helper-dock .helper-advanced summary { color:#8995a8;font-size:11px;font-weight:400;margin:0; }\n      #course-helper-dock [data-billing-status] { background:transparent;padding:0;margin-top:7px;font-size:11px;max-height:110px;overflow:auto; }\n      #course-helper-dock small { margin-top:6px; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;bottom:8px;top:auto; } }\n      #course-helper-dock > .helper-status-slot:not(:empty) { padding:0 9px 7px; }\n      #course-helper-dock .helper-status { cursor:pointer!important;margin-bottom:0!important; }\n      #course-helper-dock .helper-status::after { content:attr(data-action);display:block;font-size:10px;opacity:.8;margin-top:3px; }\n      #course-helper-dock .helper-payment-links { display:flex;gap:8px;margin:5px 9px 9px;padding:8px 0 0;border-top:1px solid #dce5f5; }\n      #course-helper-dock .helper-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:42px;padding:9px 4px;border:1px solid #2759db;border-radius:8px;color:#fff;background:#2759db;box-shadow:0 2px 6px #2759db26;text-align:center;text-decoration:none;font-size:12px;font-weight:700;white-space:nowrap; }\n      #course-helper-dock .helper-payment-links a:hover { background:#1f49bc;box-shadow:0 3px 8px #2759db38; }\n      #course-helper-dock .helper-payment-links a:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock .helper-payment-links [hidden], #course-helper-license-guide .guide-payment-links [hidden] { display:none!important; }\n      #course-helper-dock [data-dock-license-change] { margin:0 9px 8px;padding:4px 7px;border:1px solid #dfe7f2;border-radius:8px;background:#eef3fb;color:#425b7c;font-size:11px; }\n    ","dockMarkup":"<header class=\"helper-head\"><span class=\"helper-title\">学习助手</span><button type=\"button\" data-dock-toggle aria-expanded=\"true\" aria-controls=\"course-helper-body\">收起</button></header><div class=\"helper-status-slot\"></div><nav class=\"helper-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav><button type=\"button\" data-dock-license-change>更换 Token</button><div id=\"course-helper-body\" class=\"helper-body\"><div class=\"helper-billing-slot\"></div></div>","guideMarkup":"\n      <style>\n        #course-helper-license-guide { position:fixed;left:50%;top:50%;margin:0;transform:translate(-50%,-50%);width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;z-index:2147483647;padding:28px;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:20px;box-shadow:0 24px 80px #0f172a29;font:14px/1.65 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif;text-align:left;letter-spacing:0;color-scheme:light; }\n        #course-helper-license-guide::backdrop { background:#0f172a66;overflow:hidden;overscroll-behavior:contain;touch-action:none; }\n        #course-helper-license-guide * { box-sizing:border-box; }\n        #course-helper-license-guide .guide-eyebrow { margin:0 32px 6px 0;color:#64748b;font-size:12px;font-weight:500; }\n        #course-helper-license-guide h3 { margin:0 0 6px;color:#0f172a;font-size:28px;font-weight:700;line-height:1.3;letter-spacing:-.5px; }\n        #course-helper-license-guide p { margin:0;color:#64748b;font-size:12px;line-height:1.8; }\n        #course-helper-license-guide .guide-benefits { display:flex;flex-wrap:wrap;gap:4px 12px;margin:16px 0 22px;padding-bottom:18px;border-bottom:1px solid #eef2f6;color:#64748b;font-size:11px; }\n        #course-helper-license-guide form { margin:0; }\n        #course-helper-license-guide label { display:block;color:#1e293b;font-size:13px;font-weight:600; }\n        #course-helper-license-guide input { display:block;width:100%;min-width:0;height:48px;margin:8px 0 6px;padding:0 12px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;color:#1e293b;font:14px/1.5 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif; }\n        #course-helper-license-guide input::placeholder { color:#94a3b8;font-size:12px; }\n        #course-helper-license-guide input:focus { border-color:#315fee;background:#fff; }\n        #course-helper-license-guide .guide-hint { margin:0 0 16px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide .guide-service-hint { margin:0 0 10px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide button { appearance:none;font:inherit;cursor:pointer; }\n        #course-helper-license-guide .guide-payment-links { display:flex;gap:10px;margin:0 0 12px;padding:0; }\n        #course-helper-license-guide .guide-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:46px;padding:10px 6px;border:1px solid #c9d8ff;border-radius:10px;color:#2452d2;background:#eef3ff;text-align:center;text-decoration:none;font-size:14px;font-weight:700;white-space:nowrap; }\n        #course-helper-license-guide .guide-payment-links a:hover { border-color:#315fee;background:#e2ebff; }\n        #course-helper-license-guide [data-license-verify] { display:block;width:100%;min-height:48px;padding:10px 14px;border:1px solid #2759db;border-radius:10px;background:#2759db;color:#fff;font-size:14px;font-weight:700; }\n        #course-helper-license-guide [data-license-verify]:hover { background:#1f49bc; }\n        #course-helper-license-guide [data-license-later] { display:block;width:100%;margin:12px auto 0;padding:6px 8px;border:0;background:transparent;color:#64748b;font-size:12px; }\n        #course-helper-license-guide [data-license-later]:hover { color:#1e293b; }\n        #course-helper-license-guide [data-license-close] { position:absolute;right:16px;top:16px;width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:#64748b;font:22px/30px system-ui,sans-serif; }\n        #course-helper-license-guide [data-license-close]:hover { background:#f1f5f9; }\n        #course-helper-license-guide button:focus-visible, #course-helper-license-guide input:focus-visible, #course-helper-license-guide a:focus-visible { outline:2px solid #315fee;outline-offset:3px; }\n        #course-helper-license-guide [data-license-feedback] { margin-top:12px;padding:9px 11px;border:1px solid #fde4c4;border-radius:8px;background:#fff8eb;color:#975d17;font-size:12px;line-height:1.65;overflow-wrap:anywhere; }\n        #course-helper-license-guide [data-license-feedback]:empty { display:none; }\n        #course-helper-license-guide button:disabled, #course-helper-license-guide input:disabled { opacity:.55;cursor:wait; }\n        @media(max-width:400px) { #course-helper-license-guide { padding:24px 20px; } }\n      </style>\n      <button type=\"button\" data-license-close aria-label=\"关闭 Token 弹窗\">×</button>\n      <div class=\"guide-eyebrow\">课程助手</div>\n      <h3>Token</h3>\n      <p>验证 Token，即可使用查题服务。</p>\n      <div class=\"guide-benefits\"><span>验证使用权限</span><span>查询剩余次数</span><span>记录购买次数</span></div>\n      <form>\n        <label>你的 Token<input type=\"password\" data-license-entry autofocus autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"请输入 Token\" aria-describedby=\"course-helper-license-hint\"></label>\n        <p class=\"guide-hint\" id=\"course-helper-license-hint\">验证后保存在本机浏览器，无需每次输入。</p>\n        <p class=\"guide-service-hint\">购买后回来验证 Token，充值后点击“刷新余额”。</p>\n        <nav class=\"guide-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav>\n        <button type=\"submit\" data-license-verify>验证 Token</button>\n        <button type=\"button\" data-license-later>稍后再说，继续浏览</button>\n      </form>\n      <div data-license-feedback role=\"status\" aria-live=\"polite\"></div>","billingMarkup":"<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style=\"font-size:11px;color:#a36020\"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type=\"button\" data-balance>刷新余额</button></div><div data-billing-status style=\"white-space:pre-wrap;overflow-wrap:anywhere\">等待进入考试。</div><details class=\"helper-advanced\" data-exam-retry hidden><summary>重试与说明</summary><div><button type=\"button\" data-retry>原请求重试</button><button type=\"button\" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class=\"helper-advanced\" data-general-details><summary>查询记录与详情</summary><div><button type=\"button\" data-receipt-refresh>核对账务 / 刷新记录</button><button type=\"button\" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style=\"white-space:pre-wrap;overflow-wrap:anywhere\"></div><div><span>v5.5.56</span><button type=\"button\" data-export-diagnostic>导出脱敏诊断</button></div></details>","inlineMarkup":"<label>Token<input type=\"password\" data-license-inline-entry autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"面板Token\"></label><div><button type=\"submit\" data-license-save>保存</button></div>"};
+  const huayiHelperView = {"version":"5.5.56.1096","courseStatusStyle":{"position":"fixed","right":"22px","top":"50%","transform":"translateY(-50%)","zIndex":"2147483647","minWidth":"205px","maxWidth":"360px","padding":"14px 16px","border":"0","borderRadius":"10px","color":"#fff","fontSize":"15px","lineHeight":"1.5","fontWeight":"600","whiteSpace":"normal","boxShadow":"0 5px 18px rgba(0,0,0,.25)","cursor":"pointer"},"examStatusStyle":{"position":"fixed","right":"18px","bottom":"18px","zIndex":"2147483647","padding":"10px 14px","color":"#fff","background":"#1677ff","borderRadius":"8px","fontSize":"14px","lineHeight":"1.5","boxShadow":"0 4px 14px rgba(0,0,0,.25)"},"dockStyle":"\n      #course-helper-dock { position:fixed;right:16px;top:72px;width:300px;max-width:calc(100vw - 24px);z-index:2147483647;color:#24334b;background:#f8fafc;border:1px solid #dce4ee;border-radius:18px;box-shadow:0 12px 40px #172b4d24;font:13px/1.6 system-ui,\"Microsoft YaHei\",sans-serif;overflow:hidden;text-align:left;color-scheme:light; }\n      #course-helper-dock, #course-helper-dock * { box-sizing:border-box; }\n      #course-helper-dock[hidden] { display:none!important; }\n      #course-helper-dock .helper-head { display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:#fff;border-bottom:1px solid #e8edf4; }\n      #course-helper-dock .helper-title { font-size:15px;font-weight:750;color:#14253f; }\n      #course-helper-dock .helper-subtitle { font-size:11px;color:#77869b;letter-spacing:.5px; }\n      #course-helper-dock button { font:inherit;cursor:pointer;transition:filter .15s; }\n      #course-helper-dock button:hover { filter:brightness(.95); }\n      #course-helper-dock button:focus-visible, #course-helper-dock input:focus-visible, #course-helper-dock summary:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock [data-dock-toggle] { padding:5px 10px;background:#eef3fb;color:#466080;border:0;border-radius:8px;font-size:12px; }\n      #course-helper-dock .helper-body { padding:12px;max-height:calc(100dvh - 230px);overflow:auto;overscroll-behavior:contain; }\n      #course-helper-dock .helper-body[hidden] { display:none; }\n      #course-helper-dock .helper-status-slot:empty { display:none; }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { content:'运行状态';display:block;font-size:11px;font-weight:650;color:#75839a;margin:0 0 7px 2px; }\n      #course-helper-dock .helper-status { position:static!important;transform:none!important;min-width:0!important;max-width:none!important;width:100%!important;margin:0 0 10px!important;padding:11px 13px!important;box-shadow:none!important;border:0!important;border-radius:10px!important;font-size:12px!important;line-height:1.7!important;white-space:pre-wrap!important;text-align:left!important;overflow-wrap:anywhere; }\n      #course-helper-dock .helper-pause-slot { padding:0 12px 12px;background:#f8fafc; }\n      #course-helper-dock .helper-pause-slot:empty { display:none; }\n      #course-helper-dock .helper-pause { position:static!important;min-width:0!important;width:100%!important;padding:10px 12px!important;border-radius:10px!important;font-size:13px!important;box-shadow:none!important; }\n      #course-helper-dock .helper-billing { position:static!important;width:auto!important;max-height:none!important;overflow:visible!important;background:#fff!important;color:#24334b!important;padding:12px!important;border:1px solid #e3eaf3!important;border-radius:12px!important;font:inherit!important; }\n      #course-helper-dock .helper-billing summary { cursor:pointer;font-weight:700;color:#264772;margin-bottom:10px; }\n      #course-helper-dock .helper-billing label { display:block;font-size:12px;color:#697a92; }\n      #course-helper-dock .helper-billing input { display:block;width:100%!important;margin:5px 0 10px;padding:9px 10px;background:#f8fafc;border:1px solid #dce4ef;border-radius:8px;color:#172b4d;font:inherit; }\n      #course-helper-dock .helper-billing div:has(>button) { display:flex;gap:7px;margin:7px 0; }\n      #course-helper-dock .helper-billing button { flex:1;padding:8px 5px;border:1px solid #dfe7f2;border-radius:8px;background:#f5f8fd;color:#425b7c;font-size:12px; }\n      #course-helper-dock [data-license-inline][hidden] { display:none!important; }\n      #course-helper-dock [data-exam-retry][hidden] { display:none!important; }\n      #course-helper-dock [data-receipt-more][hidden] { display:none!important; }\n      #course-helper-dock .helper-receipt { border-bottom:1px solid #edf0f5;padding:8px 0;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere; }\n      #course-helper-dock [data-receipt-list] { max-height:210px;overflow:auto; }\n      #course-helper-dock [data-billing-detail] { font-size:11px;color:#66758a;margin-top:8px; }\n      #course-helper-dock .helper-billing [data-new] { color:#a66825; }\n      #course-helper-dock .helper-billing button:disabled { opacity:.45;cursor:wait; }\n      #course-helper-dock small { display:block;color:#8995a8;font-size:11px;line-height:1.65;margin-top:10px; }\n      #course-helper-dock [data-billing-status] { background:#f0f5ff;border-radius:8px;padding:10px;margin-top:10px;font-size:12px;color:#416087;line-height:1.7; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;top:12px;width:280px; } #course-helper-dock .helper-body { max-height:calc(100dvh - 160px); } }\n      /* Compact edition: open by default, manual collapse stays respected. */\n      #course-helper-dock { top:auto;bottom:16px;right:12px;width:260px;border-radius:12px;box-shadow:0 4px 18px #172b4d1a; }\n      #course-helper-dock[data-collapsed] { width:180px; }\n      #course-helper-dock .helper-head { padding:7px 9px;gap:7px;min-height:42px;border-bottom:0; }\n      #course-helper-dock .helper-title { font-size:12px;font-weight:650;white-space:nowrap; }\n      #course-helper-dock [data-dock-toggle] { padding:4px 7px;white-space:nowrap;font-size:11px; }\n      #course-helper-dock [data-dock-toggle][data-notice]::after { content:'';display:inline-block;width:5px;height:5px;background:#315fee;border-radius:50%;margin-left:3px;vertical-align:middle; }\n      #course-helper-dock .helper-pause-slot { padding:0;background:none;margin-left:auto; }\n      #course-helper-dock .helper-pause { padding:4px 8px!important;font-size:11px!important;border-radius:6px!important;white-space:nowrap;line-height:1.6!important;font-weight:500!important; }\n      #course-helper-dock .helper-body { padding:0 9px 9px;max-height:min(360px,calc(100dvh - 224px)); }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { display:none; }\n      #course-helper-dock .helper-status { margin:0 0 7px!important;padding:7px 9px!important;font-size:11px!important;line-height:1.5!important;border-radius:7px!important;max-height:100px;overflow:auto; }\n      #course-helper-dock .helper-billing { padding:9px!important;border-radius:8px!important; }\n      #course-helper-dock .helper-billing summary { margin-bottom:6px;font-size:12px; }\n      #course-helper-dock .helper-billing input { padding:6px 8px;margin:4px 0 7px; }\n      #course-helper-dock .helper-billing button { padding:6px 4px; }\n      #course-helper-dock .helper-advanced { margin-top:7px;border-top:1px solid #edf0f5;padding-top:5px; }\n      #course-helper-dock .helper-advanced summary { color:#8995a8;font-size:11px;font-weight:400;margin:0; }\n      #course-helper-dock [data-billing-status] { background:transparent;padding:0;margin-top:7px;font-size:11px;max-height:110px;overflow:auto; }\n      #course-helper-dock small { margin-top:6px; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;bottom:8px;top:auto; } }\n      #course-helper-dock > .helper-status-slot:not(:empty) { padding:0 9px 7px; }\n      #course-helper-dock .helper-status { cursor:pointer!important;margin-bottom:0!important; }\n      #course-helper-dock .helper-status::after { content:attr(data-action);display:block;font-size:10px;opacity:.8;margin-top:3px; }\n      #course-helper-dock .helper-payment-links { display:flex;gap:8px;margin:5px 9px 9px;padding:8px 0 0;border-top:1px solid #dce5f5; }\n      #course-helper-dock .helper-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:42px;padding:9px 4px;border:1px solid #2759db;border-radius:8px;color:#fff;background:#2759db;box-shadow:0 2px 6px #2759db26;text-align:center;text-decoration:none;font-size:12px;font-weight:700;white-space:nowrap; }\n      #course-helper-dock .helper-payment-links a:hover { background:#1f49bc;box-shadow:0 3px 8px #2759db38; }\n      #course-helper-dock .helper-payment-links a:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock .helper-payment-links [hidden], #course-helper-license-guide .guide-payment-links [hidden] { display:none!important; }\n      #course-helper-dock [data-dock-license-change] { margin:0 9px 8px;padding:4px 7px;border:1px solid #dfe7f2;border-radius:8px;background:#eef3fb;color:#425b7c;font-size:11px; }\n    ","dockMarkup":"<header class=\"helper-head\"><span class=\"helper-title\">学习助手</span><button type=\"button\" data-dock-toggle aria-expanded=\"true\" aria-controls=\"course-helper-body\">收起</button></header><div class=\"helper-status-slot\"></div><nav class=\"helper-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav><button type=\"button\" data-dock-license-change>更换 Token</button><div id=\"course-helper-body\" class=\"helper-body\"><div class=\"helper-billing-slot\"></div></div>","guideMarkup":"\n      <style>\n        #course-helper-license-guide { position:fixed;left:50%;top:50%;margin:0;transform:translate(-50%,-50%);width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;z-index:2147483647;padding:28px;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:20px;box-shadow:0 24px 80px #0f172a29;font:14px/1.65 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif;text-align:left;letter-spacing:0;color-scheme:light; }\n        #course-helper-license-guide::backdrop { background:#0f172a66;overflow:hidden;overscroll-behavior:contain;touch-action:none; }\n        #course-helper-license-guide * { box-sizing:border-box; }\n        #course-helper-license-guide .guide-eyebrow { margin:0 32px 6px 0;color:#64748b;font-size:12px;font-weight:500; }\n        #course-helper-license-guide h3 { margin:0 0 6px;color:#0f172a;font-size:28px;font-weight:700;line-height:1.3;letter-spacing:-.5px; }\n        #course-helper-license-guide p { margin:0;color:#64748b;font-size:12px;line-height:1.8; }\n        #course-helper-license-guide .guide-benefits { display:flex;flex-wrap:wrap;gap:4px 12px;margin:16px 0 22px;padding-bottom:18px;border-bottom:1px solid #eef2f6;color:#64748b;font-size:11px; }\n        #course-helper-license-guide form { margin:0; }\n        #course-helper-license-guide label { display:block;color:#1e293b;font-size:13px;font-weight:600; }\n        #course-helper-license-guide input { display:block;width:100%;min-width:0;height:48px;margin:8px 0 6px;padding:0 12px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;color:#1e293b;font:14px/1.5 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif; }\n        #course-helper-license-guide input::placeholder { color:#94a3b8;font-size:12px; }\n        #course-helper-license-guide input:focus { border-color:#315fee;background:#fff; }\n        #course-helper-license-guide .guide-hint { margin:0 0 16px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide .guide-service-hint { margin:0 0 10px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide button { appearance:none;font:inherit;cursor:pointer; }\n        #course-helper-license-guide .guide-payment-links { display:flex;gap:10px;margin:0 0 12px;padding:0; }\n        #course-helper-license-guide .guide-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:46px;padding:10px 6px;border:1px solid #c9d8ff;border-radius:10px;color:#2452d2;background:#eef3ff;text-align:center;text-decoration:none;font-size:14px;font-weight:700;white-space:nowrap; }\n        #course-helper-license-guide .guide-payment-links a:hover { border-color:#315fee;background:#e2ebff; }\n        #course-helper-license-guide [data-license-verify] { display:block;width:100%;min-height:48px;padding:10px 14px;border:1px solid #2759db;border-radius:10px;background:#2759db;color:#fff;font-size:14px;font-weight:700; }\n        #course-helper-license-guide [data-license-verify]:hover { background:#1f49bc; }\n        #course-helper-license-guide [data-license-later] { display:block;width:100%;margin:12px auto 0;padding:6px 8px;border:0;background:transparent;color:#64748b;font-size:12px; }\n        #course-helper-license-guide [data-license-later]:hover { color:#1e293b; }\n        #course-helper-license-guide [data-license-close] { position:absolute;right:16px;top:16px;width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:#64748b;font:22px/30px system-ui,sans-serif; }\n        #course-helper-license-guide [data-license-close]:hover { background:#f1f5f9; }\n        #course-helper-license-guide button:focus-visible, #course-helper-license-guide input:focus-visible, #course-helper-license-guide a:focus-visible { outline:2px solid #315fee;outline-offset:3px; }\n        #course-helper-license-guide [data-license-feedback] { margin-top:12px;padding:9px 11px;border:1px solid #fde4c4;border-radius:8px;background:#fff8eb;color:#975d17;font-size:12px;line-height:1.65;overflow-wrap:anywhere; }\n        #course-helper-license-guide [data-license-feedback]:empty { display:none; }\n        #course-helper-license-guide button:disabled, #course-helper-license-guide input:disabled { opacity:.55;cursor:wait; }\n        @media(max-width:400px) { #course-helper-license-guide { padding:24px 20px; } }\n      </style>\n      <button type=\"button\" data-license-close aria-label=\"关闭 Token 弹窗\">×</button>\n      <div class=\"guide-eyebrow\">课程助手</div>\n      <h3>Token</h3>\n      <p>验证 Token，即可使用查题服务。</p>\n      <div class=\"guide-benefits\"><span>验证使用权限</span><span>查询剩余次数</span><span>记录购买次数</span></div>\n      <form>\n        <label>你的 Token<input type=\"password\" data-license-entry autofocus autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"请输入 Token\" aria-describedby=\"course-helper-license-hint\"></label>\n        <p class=\"guide-hint\" id=\"course-helper-license-hint\">验证后保存在本机浏览器，无需每次输入。</p>\n        <p class=\"guide-service-hint\">购买后回来验证 Token，充值后点击“刷新余额”。</p>\n        <nav class=\"guide-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav>\n        <button type=\"submit\" data-license-verify>验证 Token</button>\n        <button type=\"button\" data-license-later>稍后再说，继续浏览</button>\n      </form>\n      <div data-license-feedback role=\"status\" aria-live=\"polite\"></div>","billingMarkup":"<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style=\"font-size:11px;color:#a36020\"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type=\"button\" data-balance>刷新余额</button></div><div data-billing-status style=\"white-space:pre-wrap;overflow-wrap:anywhere\">等待进入考试。</div><details class=\"helper-advanced\" data-exam-retry hidden><summary>重试与说明</summary><div><button type=\"button\" data-retry>原请求重试</button><button type=\"button\" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class=\"helper-advanced\" data-general-details><summary>查询记录与详情</summary><div><button type=\"button\" data-receipt-refresh>核对账务 / 刷新记录</button><button type=\"button\" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style=\"white-space:pre-wrap;overflow-wrap:anywhere\"></div><div><span>v5.5.56</span></div></details>","inlineMarkup":"<label>Token<input type=\"password\" data-license-inline-entry autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"面板Token\"></label><div><button type=\"submit\" data-license-save>保存</button></div>"};
   const hostOK = host => /(^|\.)91huayi\.com$/i.test(host);
   const billingOrigin = w.location.origin === 'https://cme28.91huayi.com';
   function pageKind(href) {
@@ -257,6 +349,7 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
       const value = String(raw || '').trim();
       if (['已完成', '学习中', '未学习'].includes(value)) return value;
       if (value === '立即学习') return '未学习';
+      if (row.matches('li.state_cour_lis') && /^(?:待学习|开始学习|继续学习|去学习|未完成)$/.test(value)) return '未学习';
       if (/^学习中(?:\s|[（(\d])/.test(value)) return '学习中';
     }
     return '未知';
@@ -342,6 +435,21 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
   let waitSince = null, completedSince = null, startAt = Date.now(), hints = [], questionError = '', epoch = 0;
   let examActionPending = false, paid = null, checkAutoExam = null, examStatusMessage = '';
   let examPaused = false, resumeExamFill = null, examSubmission = null, statusColor = '';
+  const diagnosticRecords = [];
+  let diagnosticBilling = () => ({ licensed: false, remainingSnapshot: null });
+  const diagnosticExport = createDiagnosticExporter(w,
+    () => alive && !pageAway && d.visibilityState !== 'hidden' && pageKind(w.location.href),
+    () => {
+      const page = pageKind(w.location.href), time = new Date().toISOString();
+      return {
+        filename: 'course-helper-diagnostic-v' + SCRIPT_VERSION + '-' + time.replace(/[:.]/g, '-') + '.txt',
+        data: { version: SCRIPT_VERSION, scriptVersion: SCRIPT_VERSION, platform: 'huayi_cme', time, page,
+          runtime: { origin: w.location.origin, billingOrigin },
+          paused: page === 'exam' ? examPaused : !enabled, ...diagnosticBilling(),
+          queryPending: examActionPending, trackingAvailable: !journal.unavailable,
+          media: diagnosticMedia(currentVideo()), records: diagnosticRecords }
+      };
+    });
   const bound = new Map();
   const playTried = new WeakSet();
   const playAttempts = new WeakMap();
@@ -374,7 +482,10 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     if (!statusEl) return;
     if (loginExpired) { message = loginExpiredMessage; color = '#c0392b'; }
     else if (platformBlockMessage) { message = platformBlockMessage; color = '#c0392b'; }
-    if (statusEl.textContent !== message) statusEl.textContent = message;
+    if (statusEl.textContent !== message) {
+      recordDiagnosticStatus(diagnosticRecords, message);
+      statusEl.textContent = message;
+    }
     const kind = pageKind(w.location.href);
     const action = loginExpired || platformBlockMessage || !statusEl.onclick ? '' : kind === 'exam' ? (examPaused ? '点击继续' : '点击暂停') :
       enabled ? '点击暂停' : pausedByUser ? '点击继续' : '点击开始';
@@ -481,6 +592,7 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
       billingFetch || nativeBillingFetch, billingFetch ? nativeBillingFetch : null), () => w.crypto.randomUUID());
     const tabKey = 'course-helper.huayi.authorization';
     let verifiedKey = '', remaining = null, checking = false;
+    diagnosticBilling = () => ({ licensed: !!verifiedKey, remainingSnapshot: remaining });
     let lastVerifyTime = 0, fromShared = false;
     let autoAuthorization = null, autoUsed = false, stableBatch = '', stableSince = 0;
     let repurchaseOffer = null;
@@ -776,26 +888,6 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     }
     billing.querySelector('[data-receipt-refresh]').onclick = () => void refreshReceipts();
     billing.querySelector('[data-receipt-more]').onclick = () => void refreshReceipts(true);
-    billing.querySelector('[data-export-diagnostic]').onclick = () => {
-      const link = d.createElement('a');
-      let url;
-      try {
-        const snapshot = { version: huayiHelperView.version, time: new Date().toISOString(),
-          page: pageKind(w.location.href), paused: isExam ? examPaused : !enabled, licensed: !!verifiedKey,
-          remainingSnapshot: remaining, queryPending: examActionPending, trackingAvailable: !journal.unavailable,
-          media: activeVideo ? { readyState: activeVideo.readyState, networkState: activeVideo.networkState,
-            paused: activeVideo.paused, ended: activeVideo.ended, errorCode: activeVideo.error?.code || null } : null };
-        url = w.URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: 'text/plain;charset=utf-8' }));
-        link.href = url;
-        link.download = `course-helper-diagnostic-v${snapshot.version}-${snapshot.time.replace(/[:.]/g, '-')}.txt`;
-        link.hidden = true; d.body.append(link); link.click();
-        w.setTimeout(() => w.URL.revokeObjectURL(url), 10000);
-        showBilling('已发起脱敏诊断下载，请查看浏览器下载列表；文件不包含Token、登录凭据和题目内容。');
-      } catch {
-        if (url) w.URL.revokeObjectURL(url);
-        showBilling('诊断导出未完成，请检查浏览器下载权限后重试。', 'warning');
-      } finally { link.remove(); }
-    };
     const digest = async value => Array.from(new Uint8Array(await w.crypto.subtle.digest(
       'SHA-256', new TextEncoder().encode(value))), byte => byte.toString(16).padStart(2, '0')).join('');
     function canUseBinding(licenseKey) {
@@ -1216,11 +1308,12 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     } else if (videoAuthorization?.ready) videoAuthorization.open();
   }
   function rememberMediaPlayIntent(event) {
+    if (!event.isTrusted || !event.target?.closest) return;
     const video = currentVideo();
     const player = video?.closest('#player') || video?.parentElement;
     const control = event.target.closest('button, [role="button"], [title], [aria-label], .pv-icon-btn-play, .ccH5TogglePlay');
     const label = control?.getAttribute('aria-label') || control?.getAttribute('title') || text(control);
-    if (!event.isTrusted || !video?.paused || panel?.contains(event.target) || tokenGuide?.contains(event.target) ||
+    if (!video?.paused || panel?.contains(event.target) || tokenGuide?.contains(event.target) ||
         (event.target !== video && (player === d.body || !player?.contains(event.target))) ||
         (event.target !== video && !/播放|继续|\bplay\b|\bresume\b/i.test(label) && !control?.matches('.pv-icon-btn-play, .ccH5TogglePlay')) ||
         event.target.closest('input, textarea, select, [contenteditable]') ||
@@ -1383,6 +1476,23 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     const params = new URL(url).searchParams;
     return ['cwid', 'cwrid'].flatMap(name => params.getAll(name)).filter(value => /^[\w-]{1,100}$/.test(value));
   }
+  function verifiedResultRows(rows, progress) {
+    // Some result lists omit links on completed rows. Only use links from a complete, consistent project list.
+    if (!progress || !rows.length || Number(progress[1]) >= Number(progress[2])) return null;
+    const project = [...d.querySelectorAll('li.state_cour_lis')].filter(row =>
+      row.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+    if (project.length !== Number(progress[2]) ||
+        project.filter(row => rowStatus(row) === '已完成').length !== Number(progress[1])) return null;
+    const links = new Set();
+    for (const row of project) {
+      if (!['学习中', '未学习', '待考试'].includes(rowStatus(row)) ||
+          row.matches('[inert], [aria-disabled="true"], .disabled, .locked') ||
+          row.querySelector('.state_lis_btn:is(:disabled, [aria-disabled="true"], .disabled, .locked)')) continue;
+      const url = rowURL(row);
+      if (url) links.add(url.href);
+    }
+    return rows.filter(item => links.has(item.url));
+  }
   function continueAfterResult() {
     const results = [...new Set([...d.querySelectorAll('.tips_text')]
       .filter(node => node.getClientRects().length && w.getComputedStyle(node).visibility === 'visible')
@@ -1391,37 +1501,76 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     say(result || '等待考试结果…');
     if (!result) return;
     if (!billingOrigin) { if (enabled) stop(result, false); return; }
-    const passed = ['考试通过', '完成项目学习可以申请学分了'].includes(result.replace(/[！!。]$/, ''));
-    if (!passed) {
+    const outcome = result.replace(/\s/g, '').replace(/[！!。]$/, '');
+    const lesson = outcome === '本课件已学习完毕';
+    if (!lesson && !['考试通过', '完成项目学习可以申请学分了'].includes(outcome)) {
       if (/未通过|不通过|不合格/.test(result)) stop(result, false);
       return;
     }
+    const label = lesson ? '本课件已学习完毕' : '考试通过';
     if (pausedByUser) {
-      say('考试通过，续课已暂停。');
+      say(label + '，续课已暂停。');
+      return;
+    }
+    const progress = lesson && d.body.innerText.match(/学习进度\s*[：:]?\s*(\d+)\s*[\/／]\s*(\d+)/);
+    if (progress && Number(progress[2]) > 0 && Number(progress[1]) === Number(progress[2])) {
+      stop('项目课件已全部完成。', false);
       return;
     }
     const list = originalCourseList();
-    if (!list) {
-      stop('考试通过，未找到原课程列表，请手动返回。', false);
+    if (!list && (!lesson || home)) {
+      stop(label + '，未找到原课程列表，请手动返回。', false);
       return;
     }
     const referrer = d.referrer ? new URL(d.referrer) : null;
-    const examIds = referrer?.origin === w.location.origin && pageKind(referrer.href) === 'exam' &&
+    const examIds = !lesson && referrer?.origin === w.location.origin && pageKind(referrer.href) === 'exam' &&
       (!referrer.searchParams.has('cid') || referrer.searchParams.get('cid') === scope) ? courseIds(referrer.href) : [];
     const ids = new Set([...courseIds(w.location.href), ...examIds]);
+    if (lesson) {
+      if (ids.size !== 1 || (cid && validSaved && saved.scope && saved.scope !== cid)) {
+        stop(label + '，课件编号不明确，请返回课程列表核对。', false);
+        return;
+      }
+      // A user may have started in the player, without visiting a project list.
+      const rows = readCourses().filter(item => {
+        const params = new URL(item.url).searchParams;
+        return params.getAll('cwid').length === 1 && (!scope || !params.has('cid') || params.get('cid') === scope);
+      });
+      const verified = !list && verifiedResultRows(rows, progress);
+      if (verified) {
+        if (!verified.some(item => !ids.has(item.id))) {
+          if (Date.now() - startAt < 5000) say('正在核对课件列表，等待可用的课件入口…');
+          else stop('没有可用的后续课件入口，请核对课程列表。', false);
+          return;
+        }
+        items = verified;
+        passedCourse = [...ids][0];
+        enabled = true;
+        nextCourse();
+        return;
+      }
+      if (rows.some(item => ids.has(item.id)) && rows.some(item => !ids.has(item.id))) items = rows;
+      const waitingForList = !items.some(item => ids.has(item.id)) ||
+        (!list && !items.some(item => !ids.has(item.id) && ['未学习', '学习中', '待考试'].includes(item.status)));
+      if (waitingForList && Date.now() - startAt < 5000) {
+        say('本课件已学习完毕，正在核对课件列表…');
+        return;
+      }
+    }
     const completed = items.filter(item => ids.has(item.id));
     if (completed.length !== 1) {
-      stop('考试通过，未能对应原课件，请返回课程列表核对。', false);
+      stop(label + '，未能对应原课件，请返回课程列表核对。', false);
       return;
     }
     passedCourse = completed[0].id;
     enabled = true;
+    if (!list) { nextCourse(); return; }
     navigating = true;
     save();
     clearWatchers();
-    say('考试通过，正在返回课程列表并选择下一课件…');
+    say(label + '，正在返回课程列表并选择下一课件…');
     try { w.location.assign(list.href); }
-    catch { navigating = false; stop('考试通过，请手动返回课程列表。', false); }
+    catch { navigating = false; stop(label + '，请手动返回课程列表。', false); }
   }
   function handleLoginNotice() {
     if (!alive || pageKind(w.location.href) !== 'video') return false;
@@ -1536,7 +1685,37 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     }
     return null;
   }
+  function classroomAction() {
+    const visible = el => el?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+      !el.closest('[hidden], [aria-hidden="true"]');
+    const usable = el => visible(el) && !el.closest(':disabled, [disabled], [aria-disabled="true"], [inert], .disabled, .is-disabled') &&
+      w.getComputedStyle(el).pointerEvents !== 'none';
+    const boxes = '.pv-ask-modal-wrap, .pv-ask-modal, .ccQuestionBox, .ccRightTips, .ccWrongTips, dialog, [role="dialog"], .modal, .popup, .dialog, .layui-layer';
+    for (const node of d.querySelectorAll(boxes + ', .pv-ask-head')) {
+      const box = node.matches('.pv-ask-head') ? node.closest(boxes) || node.parentElement : node;
+      if (!box || box === d.body || !visible(box) || box.querySelector('video, iframe') ||
+          panel?.contains(box) || tokenGuide?.contains(box)) continue;
+      const native = box.matches('.pv-ask-modal-wrap, .pv-ask-modal, .ccQuestionBox, .ccRightTips, .ccWrongTips');
+      if (!native && !/课堂问答|随堂问答/.test(text(box).replace(/\s/g, ''))) continue;
+      const outcome = '.pv-ask-modal-answer, .ccRightTips, .ccWrongTips';
+      const result = box.matches(outcome) ? box : [...box.querySelectorAll(outcome)].find(visible);
+      if (result) {
+        const button = [...result.querySelectorAll('button, a, [role="button"], input[type="button"], #rightBtn, #wrongBtn')]
+          .find(el => usable(el) && (el.matches('.pv-ask-default[data-type="close"]') ||
+            /^(?:继续播放|继续观看|继续学习|回看知识点|关闭|知道了|我知道了|继续)$/.test((el.value || text(el)).replace(/\s/g, ''))));
+        return button ? { box: result, button } : { box: result, question: true, feedback: true };
+      }
+      const controls = '.pv-ask-form, .pv-ask-submit, .ccQuestionList, #ccQuestionSubmit, input[type="radio"], input[type="checkbox"], [role="radio"]';
+      if (![...box.querySelectorAll(controls)].some(visible)) continue;
+      const skip = [...box.querySelectorAll('.pv-ask-skip, #ccJumpOver')].find(el => usable(el) &&
+        /^跳过(?:本题|此题)?$/.test((el.value || text(el)).replace(/\s/g, '')));
+      return skip ? { box, button: skip } : { box, question: true };
+    }
+    return null;
+  }
   function platformReminder() {
+    const classroom = classroomAction();
+    if (classroom) return classroom;
     for (const button of d.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"], .rig_btn, [onclick]')) {
       if (!/^(?:好的[，,]?)?我?知道了[！!。]?$/.test((button.matches('input') ? button.value : text(button)).replace(/\s/g, '')) ||
           !button.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || panel?.contains(button)) continue;
@@ -1561,8 +1740,23 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
   }
   function handlePlatformReminder() {
     let reminder = platformReminder();
+    if (reminder?.question) {
+      // The player can pause before or after the question becomes visible. Do not time out a learner's answer.
+      const video = currentVideo();
+      if (!reminderRecovery?.question || reminderRecovery.box !== reminder.box || reminderRecovery.video !== video) {
+        reminderRecovery = { ...reminder, video, context: videoContext(video), href: w.location.href, epoch };
+        mediaPauseIntent = null;
+        if (videoPauseTimer !== null) w.clearTimeout(videoPauseTimer);
+        videoPauseTimer = null;
+        if (video && !video.paused && !video.ended) {
+          try { video.pause(); } catch { /* The site still controls the question. */ }
+        }
+      }
+      say(reminder.feedback ? '请确认课堂问答结果，关闭后自动续播。' : '课堂问答待作答，请选择并提交，结束后自动续播。');
+      return true;
+    }
     const pendingBox = reminderRecovery?.box;
-    if (pendingBox?.isConnected && pendingBox.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+    if (!reminderRecovery?.question && pendingBox?.isConnected && pendingBox.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
         (reminderRecovery.attempted || !reminder || reminder.box !== pendingBox)) reminder = reminderRecovery;
     if (reminder) {
       const context = videoContext(activeVideo);
@@ -1672,6 +1866,7 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
   }
   function onVideoPause(video) {
     if (!alive || !enabled || video !== currentVideo() || !video.paused || videoFinished(video) || pageAway || restoreWatchers) return;
+    if (reminderRecovery?.question || classroomAction()) { tick(); return; }
     const context = videoContext(video);
     if (mediaPauseIntent?.video === video && mediaPauseIntent.context === context && Date.now() - mediaPauseIntent.at < 1000) {
       pauseByUser('已暂停；点击“开始 / 继续”恢复。', false);
@@ -1850,6 +2045,7 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     panel.setAttribute('aria-label', '课程助手控制台');
     panel.classList.add('notranslate');
     panel.innerHTML = huayiHelperView.dockMarkup;
+    diagnosticExport.mount(panel);
     const style = d.createElement('style'); style.textContent = huayiHelperView.dockStyle; panel.prepend(style);
     const body = panel.querySelector('.helper-body');
     const toggle = panel.querySelector('[data-dock-toggle]');
@@ -2005,6 +2201,7 @@ function startHuayiAdapter(w, parseHints, createBillingClient, journal, validLic
     else scheduleRecovery();
   }
   function destroy() {
+    diagnosticExport.destroy();
     alive = false; epoch++; clearWatchers(); panel?.remove();
     restoreUpstreamPopupSourceBlocks();
     if (listRefreshTimer !== null) w.clearTimeout(listRefreshTimer);
@@ -2183,7 +2380,7 @@ function watchHuayiExamSubmission(w, isPaused) {
 function startJumingAdapter(w, parseHints, createBillingClient, journal, validLicenseFormat,
   tokenBalanceTransport, tokenVerificationMessages, billingFetch) {
   const d = w.document;
-  const jumingHelperView = {"version":"5.5.56.1094","courseStatusStyle":{"position":"fixed","right":"22px","top":"50%","transform":"translateY(-50%)","zIndex":"2147483647","minWidth":"205px","maxWidth":"360px","padding":"14px 16px","border":"0","borderRadius":"10px","color":"#fff","fontSize":"15px","lineHeight":"1.5","fontWeight":"600","whiteSpace":"normal","boxShadow":"0 5px 18px rgba(0,0,0,.25)","cursor":"pointer"},"examStatusStyle":{"position":"fixed","right":"18px","bottom":"18px","zIndex":"2147483647","padding":"10px 14px","color":"#fff","background":"#1677ff","borderRadius":"8px","fontSize":"14px","lineHeight":"1.5","boxShadow":"0 4px 14px rgba(0,0,0,.25)"},"dockStyle":"\n      #course-helper-dock { position:fixed;right:16px;top:72px;width:300px;max-width:calc(100vw - 24px);z-index:2147483647;color:#24334b;background:#f8fafc;border:1px solid #dce4ee;border-radius:18px;box-shadow:0 12px 40px #172b4d24;font:13px/1.6 system-ui,\"Microsoft YaHei\",sans-serif;overflow:hidden;text-align:left;color-scheme:light; }\n      #course-helper-dock, #course-helper-dock * { box-sizing:border-box; }\n      #course-helper-dock[hidden] { display:none!important; }\n      #course-helper-dock .helper-head { display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:#fff;border-bottom:1px solid #e8edf4; }\n      #course-helper-dock .helper-title { font-size:15px;font-weight:750;color:#14253f; }\n      #course-helper-dock .helper-subtitle { font-size:11px;color:#77869b;letter-spacing:.5px; }\n      #course-helper-dock button { font:inherit;cursor:pointer;transition:filter .15s; }\n      #course-helper-dock button:hover { filter:brightness(.95); }\n      #course-helper-dock button:focus-visible, #course-helper-dock input:focus-visible, #course-helper-dock summary:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock [data-dock-toggle] { padding:5px 10px;background:#eef3fb;color:#466080;border:0;border-radius:8px;font-size:12px; }\n      #course-helper-dock .helper-body { padding:12px;max-height:calc(100dvh - 230px);overflow:auto;overscroll-behavior:contain; }\n      #course-helper-dock .helper-body[hidden] { display:none; }\n      #course-helper-dock .helper-status-slot:empty { display:none; }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { content:'运行状态';display:block;font-size:11px;font-weight:650;color:#75839a;margin:0 0 7px 2px; }\n      #course-helper-dock .helper-status { position:static!important;transform:none!important;min-width:0!important;max-width:none!important;width:100%!important;margin:0 0 10px!important;padding:11px 13px!important;box-shadow:none!important;border:0!important;border-radius:10px!important;font-size:12px!important;line-height:1.7!important;white-space:pre-wrap!important;text-align:left!important;overflow-wrap:anywhere; }\n      #course-helper-dock .helper-pause-slot { padding:0 12px 12px;background:#f8fafc; }\n      #course-helper-dock .helper-pause-slot:empty { display:none; }\n      #course-helper-dock .helper-pause { position:static!important;min-width:0!important;width:100%!important;padding:10px 12px!important;border-radius:10px!important;font-size:13px!important;box-shadow:none!important; }\n      #course-helper-dock .helper-billing { position:static!important;width:auto!important;max-height:none!important;overflow:visible!important;background:#fff!important;color:#24334b!important;padding:12px!important;border:1px solid #e3eaf3!important;border-radius:12px!important;font:inherit!important; }\n      #course-helper-dock .helper-billing summary { cursor:pointer;font-weight:700;color:#264772;margin-bottom:10px; }\n      #course-helper-dock .helper-billing label { display:block;font-size:12px;color:#697a92; }\n      #course-helper-dock .helper-billing input { display:block;width:100%!important;margin:5px 0 10px;padding:9px 10px;background:#f8fafc;border:1px solid #dce4ef;border-radius:8px;color:#172b4d;font:inherit; }\n      #course-helper-dock .helper-billing div:has(>button) { display:flex;gap:7px;margin:7px 0; }\n      #course-helper-dock .helper-billing button { flex:1;padding:8px 5px;border:1px solid #dfe7f2;border-radius:8px;background:#f5f8fd;color:#425b7c;font-size:12px; }\n      #course-helper-dock [data-license-inline][hidden] { display:none!important; }\n      #course-helper-dock [data-exam-retry][hidden] { display:none!important; }\n      #course-helper-dock [data-receipt-more][hidden] { display:none!important; }\n      #course-helper-dock .helper-receipt { border-bottom:1px solid #edf0f5;padding:8px 0;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere; }\n      #course-helper-dock [data-receipt-list] { max-height:210px;overflow:auto; }\n      #course-helper-dock [data-billing-detail] { font-size:11px;color:#66758a;margin-top:8px; }\n      #course-helper-dock .helper-billing [data-new] { color:#a66825; }\n      #course-helper-dock .helper-billing button:disabled { opacity:.45;cursor:wait; }\n      #course-helper-dock small { display:block;color:#8995a8;font-size:11px;line-height:1.65;margin-top:10px; }\n      #course-helper-dock [data-billing-status] { background:#f0f5ff;border-radius:8px;padding:10px;margin-top:10px;font-size:12px;color:#416087;line-height:1.7; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;top:12px;width:280px; } #course-helper-dock .helper-body { max-height:calc(100dvh - 160px); } }\n      /* Compact edition: open by default, manual collapse stays respected. */\n      #course-helper-dock { top:auto;bottom:16px;right:12px;width:260px;border-radius:12px;box-shadow:0 4px 18px #172b4d1a; }\n      #course-helper-dock[data-collapsed] { width:180px; }\n      #course-helper-dock .helper-head { padding:7px 9px;gap:7px;min-height:42px;border-bottom:0; }\n      #course-helper-dock .helper-title { font-size:12px;font-weight:650;white-space:nowrap; }\n      #course-helper-dock [data-dock-toggle] { padding:4px 7px;white-space:nowrap;font-size:11px; }\n      #course-helper-dock [data-dock-toggle][data-notice]::after { content:'';display:inline-block;width:5px;height:5px;background:#315fee;border-radius:50%;margin-left:3px;vertical-align:middle; }\n      #course-helper-dock .helper-pause-slot { padding:0;background:none;margin-left:auto; }\n      #course-helper-dock .helper-pause { padding:4px 8px!important;font-size:11px!important;border-radius:6px!important;white-space:nowrap;line-height:1.6!important;font-weight:500!important; }\n      #course-helper-dock .helper-body { padding:0 9px 9px;max-height:min(360px,calc(100dvh - 224px)); }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { display:none; }\n      #course-helper-dock .helper-status { margin:0 0 7px!important;padding:7px 9px!important;font-size:11px!important;line-height:1.5!important;border-radius:7px!important;max-height:100px;overflow:auto; }\n      #course-helper-dock .helper-billing { padding:9px!important;border-radius:8px!important; }\n      #course-helper-dock .helper-billing summary { margin-bottom:6px;font-size:12px; }\n      #course-helper-dock .helper-billing input { padding:6px 8px;margin:4px 0 7px; }\n      #course-helper-dock .helper-billing button { padding:6px 4px; }\n      #course-helper-dock .helper-advanced { margin-top:7px;border-top:1px solid #edf0f5;padding-top:5px; }\n      #course-helper-dock .helper-advanced summary { color:#8995a8;font-size:11px;font-weight:400;margin:0; }\n      #course-helper-dock [data-billing-status] { background:transparent;padding:0;margin-top:7px;font-size:11px;max-height:110px;overflow:auto; }\n      #course-helper-dock small { margin-top:6px; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;bottom:8px;top:auto; } }\n      #course-helper-dock > .helper-status-slot:not(:empty) { padding:0 9px 7px; }\n      #course-helper-dock .helper-status { cursor:pointer!important;margin-bottom:0!important; }\n      #course-helper-dock .helper-status::after { content:attr(data-action);display:block;font-size:10px;opacity:.8;margin-top:3px; }\n      #course-helper-dock .helper-payment-links { display:flex;gap:8px;margin:5px 9px 9px;padding:8px 0 0;border-top:1px solid #dce5f5; }\n      #course-helper-dock .helper-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:42px;padding:9px 4px;border:1px solid #2759db;border-radius:8px;color:#fff;background:#2759db;box-shadow:0 2px 6px #2759db26;text-align:center;text-decoration:none;font-size:12px;font-weight:700;white-space:nowrap; }\n      #course-helper-dock .helper-payment-links a:hover { background:#1f49bc;box-shadow:0 3px 8px #2759db38; }\n      #course-helper-dock .helper-payment-links a:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock .helper-payment-links [hidden], #course-helper-license-guide .guide-payment-links [hidden] { display:none!important; }\n      #course-helper-dock [data-dock-license-change] { margin:0 9px 8px;padding:4px 7px;border:1px solid #dfe7f2;border-radius:8px;background:#eef3fb;color:#425b7c;font-size:11px; }\n    ","dockMarkup":"<header class=\"helper-head\"><span class=\"helper-title\">学习助手</span><button type=\"button\" data-dock-toggle aria-expanded=\"true\" aria-controls=\"course-helper-body\">收起</button></header><div class=\"helper-status-slot\"></div><nav class=\"helper-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav><button type=\"button\" data-dock-license-change>更换 Token</button><div id=\"course-helper-body\" class=\"helper-body\"><div class=\"helper-billing-slot\"></div></div>","guideMarkup":"\n      <style>\n        #course-helper-license-guide { position:fixed;left:50%;top:50%;margin:0;transform:translate(-50%,-50%);width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;z-index:2147483647;padding:28px;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:20px;box-shadow:0 24px 80px #0f172a29;font:14px/1.65 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif;text-align:left;letter-spacing:0;color-scheme:light; }\n        #course-helper-license-guide::backdrop { background:#0f172a66;overflow:hidden;overscroll-behavior:contain;touch-action:none; }\n        #course-helper-license-guide * { box-sizing:border-box; }\n        #course-helper-license-guide .guide-eyebrow { margin:0 32px 6px 0;color:#64748b;font-size:12px;font-weight:500; }\n        #course-helper-license-guide h3 { margin:0 0 6px;color:#0f172a;font-size:28px;font-weight:700;line-height:1.3;letter-spacing:-.5px; }\n        #course-helper-license-guide p { margin:0;color:#64748b;font-size:12px;line-height:1.8; }\n        #course-helper-license-guide .guide-benefits { display:flex;flex-wrap:wrap;gap:4px 12px;margin:16px 0 22px;padding-bottom:18px;border-bottom:1px solid #eef2f6;color:#64748b;font-size:11px; }\n        #course-helper-license-guide form { margin:0; }\n        #course-helper-license-guide label { display:block;color:#1e293b;font-size:13px;font-weight:600; }\n        #course-helper-license-guide input { display:block;width:100%;min-width:0;height:48px;margin:8px 0 6px;padding:0 12px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;color:#1e293b;font:14px/1.5 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif; }\n        #course-helper-license-guide input::placeholder { color:#94a3b8;font-size:12px; }\n        #course-helper-license-guide input:focus { border-color:#315fee;background:#fff; }\n        #course-helper-license-guide .guide-hint { margin:0 0 16px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide .guide-service-hint { margin:0 0 10px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide button { appearance:none;font:inherit;cursor:pointer; }\n        #course-helper-license-guide .guide-payment-links { display:flex;gap:10px;margin:0 0 12px;padding:0; }\n        #course-helper-license-guide .guide-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:46px;padding:10px 6px;border:1px solid #c9d8ff;border-radius:10px;color:#2452d2;background:#eef3ff;text-align:center;text-decoration:none;font-size:14px;font-weight:700;white-space:nowrap; }\n        #course-helper-license-guide .guide-payment-links a:hover { border-color:#315fee;background:#e2ebff; }\n        #course-helper-license-guide [data-license-verify] { display:block;width:100%;min-height:48px;padding:10px 14px;border:1px solid #2759db;border-radius:10px;background:#2759db;color:#fff;font-size:14px;font-weight:700; }\n        #course-helper-license-guide [data-license-verify]:hover { background:#1f49bc; }\n        #course-helper-license-guide [data-license-later] { display:block;width:100%;margin:12px auto 0;padding:6px 8px;border:0;background:transparent;color:#64748b;font-size:12px; }\n        #course-helper-license-guide [data-license-later]:hover { color:#1e293b; }\n        #course-helper-license-guide [data-license-close] { position:absolute;right:16px;top:16px;width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:#64748b;font:22px/30px system-ui,sans-serif; }\n        #course-helper-license-guide [data-license-close]:hover { background:#f1f5f9; }\n        #course-helper-license-guide button:focus-visible, #course-helper-license-guide input:focus-visible, #course-helper-license-guide a:focus-visible { outline:2px solid #315fee;outline-offset:3px; }\n        #course-helper-license-guide [data-license-feedback] { margin-top:12px;padding:9px 11px;border:1px solid #fde4c4;border-radius:8px;background:#fff8eb;color:#975d17;font-size:12px;line-height:1.65;overflow-wrap:anywhere; }\n        #course-helper-license-guide [data-license-feedback]:empty { display:none; }\n        #course-helper-license-guide button:disabled, #course-helper-license-guide input:disabled { opacity:.55;cursor:wait; }\n        @media(max-width:400px) { #course-helper-license-guide { padding:24px 20px; } }\n      </style>\n      <button type=\"button\" data-license-close aria-label=\"关闭 Token 弹窗\">×</button>\n      <div class=\"guide-eyebrow\">课程助手</div>\n      <h3>Token</h3>\n      <p>验证 Token，即可使用查题服务。</p>\n      <div class=\"guide-benefits\"><span>验证使用权限</span><span>查询剩余次数</span><span>记录购买次数</span></div>\n      <form>\n        <label>你的 Token<input type=\"password\" data-license-entry autofocus autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"请输入 Token\" aria-describedby=\"course-helper-license-hint\"></label>\n        <p class=\"guide-hint\" id=\"course-helper-license-hint\">验证后保存在本机浏览器，无需每次输入。</p>\n        <p class=\"guide-service-hint\">购买后回来验证 Token，充值后点击“刷新余额”。</p>\n        <nav class=\"guide-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav>\n        <button type=\"submit\" data-license-verify>验证 Token</button>\n        <button type=\"button\" data-license-later>稍后再说，继续浏览</button>\n      </form>\n      <div data-license-feedback role=\"status\" aria-live=\"polite\"></div>","billingMarkup":"<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style=\"font-size:11px;color:#a36020\"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type=\"button\" data-balance>刷新余额</button></div><div data-billing-status style=\"white-space:pre-wrap;overflow-wrap:anywhere\">等待进入考试。</div><details class=\"helper-advanced\" data-exam-retry hidden><summary>重试与说明</summary><div><button type=\"button\" data-retry>原请求重试</button><button type=\"button\" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class=\"helper-advanced\" data-general-details><summary>查询记录与详情</summary><div><button type=\"button\" data-receipt-refresh>核对账务 / 刷新记录</button><button type=\"button\" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style=\"white-space:pre-wrap;overflow-wrap:anywhere\"></div><div><span>v5.5.56</span><button type=\"button\" data-export-diagnostic>导出脱敏诊断</button></div></details>","inlineMarkup":"<label>Token<input type=\"password\" data-license-inline-entry autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"面板Token\"></label><div><button type=\"submit\" data-license-save>保存</button></div>"};
+  const jumingHelperView = {"version":"5.5.56.1096","courseStatusStyle":{"position":"fixed","right":"22px","top":"50%","transform":"translateY(-50%)","zIndex":"2147483647","minWidth":"205px","maxWidth":"360px","padding":"14px 16px","border":"0","borderRadius":"10px","color":"#fff","fontSize":"15px","lineHeight":"1.5","fontWeight":"600","whiteSpace":"normal","boxShadow":"0 5px 18px rgba(0,0,0,.25)","cursor":"pointer"},"examStatusStyle":{"position":"fixed","right":"18px","bottom":"18px","zIndex":"2147483647","padding":"10px 14px","color":"#fff","background":"#1677ff","borderRadius":"8px","fontSize":"14px","lineHeight":"1.5","boxShadow":"0 4px 14px rgba(0,0,0,.25)"},"dockStyle":"\n      #course-helper-dock { position:fixed;right:16px;top:72px;width:300px;max-width:calc(100vw - 24px);z-index:2147483647;color:#24334b;background:#f8fafc;border:1px solid #dce4ee;border-radius:18px;box-shadow:0 12px 40px #172b4d24;font:13px/1.6 system-ui,\"Microsoft YaHei\",sans-serif;overflow:hidden;text-align:left;color-scheme:light; }\n      #course-helper-dock, #course-helper-dock * { box-sizing:border-box; }\n      #course-helper-dock[hidden] { display:none!important; }\n      #course-helper-dock .helper-head { display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:#fff;border-bottom:1px solid #e8edf4; }\n      #course-helper-dock .helper-title { font-size:15px;font-weight:750;color:#14253f; }\n      #course-helper-dock .helper-subtitle { font-size:11px;color:#77869b;letter-spacing:.5px; }\n      #course-helper-dock button { font:inherit;cursor:pointer;transition:filter .15s; }\n      #course-helper-dock button:hover { filter:brightness(.95); }\n      #course-helper-dock button:focus-visible, #course-helper-dock input:focus-visible, #course-helper-dock summary:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock [data-dock-toggle] { padding:5px 10px;background:#eef3fb;color:#466080;border:0;border-radius:8px;font-size:12px; }\n      #course-helper-dock .helper-body { padding:12px;max-height:calc(100dvh - 230px);overflow:auto;overscroll-behavior:contain; }\n      #course-helper-dock .helper-body[hidden] { display:none; }\n      #course-helper-dock .helper-status-slot:empty { display:none; }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { content:'运行状态';display:block;font-size:11px;font-weight:650;color:#75839a;margin:0 0 7px 2px; }\n      #course-helper-dock .helper-status { position:static!important;transform:none!important;min-width:0!important;max-width:none!important;width:100%!important;margin:0 0 10px!important;padding:11px 13px!important;box-shadow:none!important;border:0!important;border-radius:10px!important;font-size:12px!important;line-height:1.7!important;white-space:pre-wrap!important;text-align:left!important;overflow-wrap:anywhere; }\n      #course-helper-dock .helper-pause-slot { padding:0 12px 12px;background:#f8fafc; }\n      #course-helper-dock .helper-pause-slot:empty { display:none; }\n      #course-helper-dock .helper-pause { position:static!important;min-width:0!important;width:100%!important;padding:10px 12px!important;border-radius:10px!important;font-size:13px!important;box-shadow:none!important; }\n      #course-helper-dock .helper-billing { position:static!important;width:auto!important;max-height:none!important;overflow:visible!important;background:#fff!important;color:#24334b!important;padding:12px!important;border:1px solid #e3eaf3!important;border-radius:12px!important;font:inherit!important; }\n      #course-helper-dock .helper-billing summary { cursor:pointer;font-weight:700;color:#264772;margin-bottom:10px; }\n      #course-helper-dock .helper-billing label { display:block;font-size:12px;color:#697a92; }\n      #course-helper-dock .helper-billing input { display:block;width:100%!important;margin:5px 0 10px;padding:9px 10px;background:#f8fafc;border:1px solid #dce4ef;border-radius:8px;color:#172b4d;font:inherit; }\n      #course-helper-dock .helper-billing div:has(>button) { display:flex;gap:7px;margin:7px 0; }\n      #course-helper-dock .helper-billing button { flex:1;padding:8px 5px;border:1px solid #dfe7f2;border-radius:8px;background:#f5f8fd;color:#425b7c;font-size:12px; }\n      #course-helper-dock [data-license-inline][hidden] { display:none!important; }\n      #course-helper-dock [data-exam-retry][hidden] { display:none!important; }\n      #course-helper-dock [data-receipt-more][hidden] { display:none!important; }\n      #course-helper-dock .helper-receipt { border-bottom:1px solid #edf0f5;padding:8px 0;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere; }\n      #course-helper-dock [data-receipt-list] { max-height:210px;overflow:auto; }\n      #course-helper-dock [data-billing-detail] { font-size:11px;color:#66758a;margin-top:8px; }\n      #course-helper-dock .helper-billing [data-new] { color:#a66825; }\n      #course-helper-dock .helper-billing button:disabled { opacity:.45;cursor:wait; }\n      #course-helper-dock small { display:block;color:#8995a8;font-size:11px;line-height:1.65;margin-top:10px; }\n      #course-helper-dock [data-billing-status] { background:#f0f5ff;border-radius:8px;padding:10px;margin-top:10px;font-size:12px;color:#416087;line-height:1.7; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;top:12px;width:280px; } #course-helper-dock .helper-body { max-height:calc(100dvh - 160px); } }\n      /* Compact edition: open by default, manual collapse stays respected. */\n      #course-helper-dock { top:auto;bottom:16px;right:12px;width:260px;border-radius:12px;box-shadow:0 4px 18px #172b4d1a; }\n      #course-helper-dock[data-collapsed] { width:180px; }\n      #course-helper-dock .helper-head { padding:7px 9px;gap:7px;min-height:42px;border-bottom:0; }\n      #course-helper-dock .helper-title { font-size:12px;font-weight:650;white-space:nowrap; }\n      #course-helper-dock [data-dock-toggle] { padding:4px 7px;white-space:nowrap;font-size:11px; }\n      #course-helper-dock [data-dock-toggle][data-notice]::after { content:'';display:inline-block;width:5px;height:5px;background:#315fee;border-radius:50%;margin-left:3px;vertical-align:middle; }\n      #course-helper-dock .helper-pause-slot { padding:0;background:none;margin-left:auto; }\n      #course-helper-dock .helper-pause { padding:4px 8px!important;font-size:11px!important;border-radius:6px!important;white-space:nowrap;line-height:1.6!important;font-weight:500!important; }\n      #course-helper-dock .helper-body { padding:0 9px 9px;max-height:min(360px,calc(100dvh - 224px)); }\n      #course-helper-dock .helper-status-slot:not(:empty)::before { display:none; }\n      #course-helper-dock .helper-status { margin:0 0 7px!important;padding:7px 9px!important;font-size:11px!important;line-height:1.5!important;border-radius:7px!important;max-height:100px;overflow:auto; }\n      #course-helper-dock .helper-billing { padding:9px!important;border-radius:8px!important; }\n      #course-helper-dock .helper-billing summary { margin-bottom:6px;font-size:12px; }\n      #course-helper-dock .helper-billing input { padding:6px 8px;margin:4px 0 7px; }\n      #course-helper-dock .helper-billing button { padding:6px 4px; }\n      #course-helper-dock .helper-advanced { margin-top:7px;border-top:1px solid #edf0f5;padding-top:5px; }\n      #course-helper-dock .helper-advanced summary { color:#8995a8;font-size:11px;font-weight:400;margin:0; }\n      #course-helper-dock [data-billing-status] { background:transparent;padding:0;margin-top:7px;font-size:11px;max-height:110px;overflow:auto; }\n      #course-helper-dock small { margin-top:6px; }\n      @media(max-width:600px) { #course-helper-dock { right:8px;bottom:8px;top:auto; } }\n      #course-helper-dock > .helper-status-slot:not(:empty) { padding:0 9px 7px; }\n      #course-helper-dock .helper-status { cursor:pointer!important;margin-bottom:0!important; }\n      #course-helper-dock .helper-status::after { content:attr(data-action);display:block;font-size:10px;opacity:.8;margin-top:3px; }\n      #course-helper-dock .helper-payment-links { display:flex;gap:8px;margin:5px 9px 9px;padding:8px 0 0;border-top:1px solid #dce5f5; }\n      #course-helper-dock .helper-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:42px;padding:9px 4px;border:1px solid #2759db;border-radius:8px;color:#fff;background:#2759db;box-shadow:0 2px 6px #2759db26;text-align:center;text-decoration:none;font-size:12px;font-weight:700;white-space:nowrap; }\n      #course-helper-dock .helper-payment-links a:hover { background:#1f49bc;box-shadow:0 3px 8px #2759db38; }\n      #course-helper-dock .helper-payment-links a:focus-visible { outline:2px solid #4f7cff;outline-offset:2px; }\n      #course-helper-dock .helper-payment-links [hidden], #course-helper-license-guide .guide-payment-links [hidden] { display:none!important; }\n      #course-helper-dock [data-dock-license-change] { margin:0 9px 8px;padding:4px 7px;border:1px solid #dfe7f2;border-radius:8px;background:#eef3fb;color:#425b7c;font-size:11px; }\n    ","dockMarkup":"<header class=\"helper-head\"><span class=\"helper-title\">学习助手</span><button type=\"button\" data-dock-toggle aria-expanded=\"true\" aria-controls=\"course-helper-body\">收起</button></header><div class=\"helper-status-slot\"></div><nav class=\"helper-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav><button type=\"button\" data-dock-license-change>更换 Token</button><div id=\"course-helper-body\" class=\"helper-body\"><div class=\"helper-billing-slot\"></div></div>","guideMarkup":"\n      <style>\n        #course-helper-license-guide { position:fixed;left:50%;top:50%;margin:0;transform:translate(-50%,-50%);width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;z-index:2147483647;padding:28px;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:20px;box-shadow:0 24px 80px #0f172a29;font:14px/1.65 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif;text-align:left;letter-spacing:0;color-scheme:light; }\n        #course-helper-license-guide::backdrop { background:#0f172a66;overflow:hidden;overscroll-behavior:contain;touch-action:none; }\n        #course-helper-license-guide * { box-sizing:border-box; }\n        #course-helper-license-guide .guide-eyebrow { margin:0 32px 6px 0;color:#64748b;font-size:12px;font-weight:500; }\n        #course-helper-license-guide h3 { margin:0 0 6px;color:#0f172a;font-size:28px;font-weight:700;line-height:1.3;letter-spacing:-.5px; }\n        #course-helper-license-guide p { margin:0;color:#64748b;font-size:12px;line-height:1.8; }\n        #course-helper-license-guide .guide-benefits { display:flex;flex-wrap:wrap;gap:4px 12px;margin:16px 0 22px;padding-bottom:18px;border-bottom:1px solid #eef2f6;color:#64748b;font-size:11px; }\n        #course-helper-license-guide form { margin:0; }\n        #course-helper-license-guide label { display:block;color:#1e293b;font-size:13px;font-weight:600; }\n        #course-helper-license-guide input { display:block;width:100%;min-width:0;height:48px;margin:8px 0 6px;padding:0 12px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;color:#1e293b;font:14px/1.5 \"Microsoft YaHei\",\"PingFang SC\",system-ui,sans-serif; }\n        #course-helper-license-guide input::placeholder { color:#94a3b8;font-size:12px; }\n        #course-helper-license-guide input:focus { border-color:#315fee;background:#fff; }\n        #course-helper-license-guide .guide-hint { margin:0 0 16px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide .guide-service-hint { margin:0 0 10px;color:#64748b;font-size:11px; }\n        #course-helper-license-guide button { appearance:none;font:inherit;cursor:pointer; }\n        #course-helper-license-guide .guide-payment-links { display:flex;gap:10px;margin:0 0 12px;padding:0; }\n        #course-helper-license-guide .guide-payment-links a { display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:46px;padding:10px 6px;border:1px solid #c9d8ff;border-radius:10px;color:#2452d2;background:#eef3ff;text-align:center;text-decoration:none;font-size:14px;font-weight:700;white-space:nowrap; }\n        #course-helper-license-guide .guide-payment-links a:hover { border-color:#315fee;background:#e2ebff; }\n        #course-helper-license-guide [data-license-verify] { display:block;width:100%;min-height:48px;padding:10px 14px;border:1px solid #2759db;border-radius:10px;background:#2759db;color:#fff;font-size:14px;font-weight:700; }\n        #course-helper-license-guide [data-license-verify]:hover { background:#1f49bc; }\n        #course-helper-license-guide [data-license-later] { display:block;width:100%;margin:12px auto 0;padding:6px 8px;border:0;background:transparent;color:#64748b;font-size:12px; }\n        #course-helper-license-guide [data-license-later]:hover { color:#1e293b; }\n        #course-helper-license-guide [data-license-close] { position:absolute;right:16px;top:16px;width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:#64748b;font:22px/30px system-ui,sans-serif; }\n        #course-helper-license-guide [data-license-close]:hover { background:#f1f5f9; }\n        #course-helper-license-guide button:focus-visible, #course-helper-license-guide input:focus-visible, #course-helper-license-guide a:focus-visible { outline:2px solid #315fee;outline-offset:3px; }\n        #course-helper-license-guide [data-license-feedback] { margin-top:12px;padding:9px 11px;border:1px solid #fde4c4;border-radius:8px;background:#fff8eb;color:#975d17;font-size:12px;line-height:1.65;overflow-wrap:anywhere; }\n        #course-helper-license-guide [data-license-feedback]:empty { display:none; }\n        #course-helper-license-guide button:disabled, #course-helper-license-guide input:disabled { opacity:.55;cursor:wait; }\n        @media(max-width:400px) { #course-helper-license-guide { padding:24px 20px; } }\n      </style>\n      <button type=\"button\" data-license-close aria-label=\"关闭 Token 弹窗\">×</button>\n      <div class=\"guide-eyebrow\">课程助手</div>\n      <h3>Token</h3>\n      <p>验证 Token，即可使用查题服务。</p>\n      <div class=\"guide-benefits\"><span>验证使用权限</span><span>查询剩余次数</span><span>记录购买次数</span></div>\n      <form>\n        <label>你的 Token<input type=\"password\" data-license-entry autofocus autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"请输入 Token\" aria-describedby=\"course-helper-license-hint\"></label>\n        <p class=\"guide-hint\" id=\"course-helper-license-hint\">验证后保存在本机浏览器，无需每次输入。</p>\n        <p class=\"guide-service-hint\">购买后回来验证 Token，充值后点击“刷新余额”。</p>\n        <nav class=\"guide-payment-links\" aria-label=\"Token 服务\"><a data-token-service=\"new\" href=\"https://api.axetk.icu/payment-test/portal/#new\" target=\"_blank\" rel=\"noopener noreferrer\">获取 Token</a><a data-token-service=\"topup\" href=\"https://api.axetk.icu/payment-test/portal/#topup\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"自动填入当前 Token，付款前请核对\">Token 充值</a></nav>\n        <button type=\"submit\" data-license-verify>验证 Token</button>\n        <button type=\"button\" data-license-later>稍后再说，继续浏览</button>\n      </form>\n      <div data-license-feedback role=\"status\" aria-live=\"polite\"></div>","billingMarkup":"<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style=\"font-size:11px;color:#a36020\"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type=\"button\" data-balance>刷新余额</button></div><div data-billing-status style=\"white-space:pre-wrap;overflow-wrap:anywhere\">等待进入考试。</div><details class=\"helper-advanced\" data-exam-retry hidden><summary>重试与说明</summary><div><button type=\"button\" data-retry>原请求重试</button><button type=\"button\" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class=\"helper-advanced\" data-general-details><summary>查询记录与详情</summary><div><button type=\"button\" data-receipt-refresh>核对账务 / 刷新记录</button><button type=\"button\" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style=\"white-space:pre-wrap;overflow-wrap:anywhere\"></div><div><span>v5.5.56</span></div></details>","inlineMarkup":"<label>Token<input type=\"password\" data-license-inline-entry autocomplete=\"off\" spellcheck=\"false\" placeholder=\"请粘贴完整的 Token\" aria-label=\"面板Token\"></label><div><button type=\"submit\" data-license-save>保存</button></div>"};
   const hostOK = host => /(^|\.)jumingedu\.com$/i.test(host);
   function pageKind(href) {
     const url = new URL(href);
@@ -2453,16 +2650,20 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     return messages[error?.message] || '请求结果无法确认，请只使用“原请求重试”。';
   }
 
+  const diagnosticRecords = [];
+  const diagnosticExport = createDiagnosticExporter(w,
+    () => alive && !pageAway && d.visibilityState !== 'hidden' && pageKind(w.location.href),
+    () => ({ filename: 'course-helper-juming-' + Date.now() + '.json', data: diagnostic() }));
+
   function safeLabel(value) {
-    return String(value || '').replace(/https?:\/\/\S+/gi, '[链接已隐藏]')
-      .replace(/(?:[0-9A-F]{4}-){9}[0-9A-F]{4}/gi, '[Token已隐藏]')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 80);
+    return diagnosticText(value).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 80);
   }
 
   function diagnostic() {
     const parsed = parseQuestions();
     return {
-      version: jumingHelperView.version,
+      version: jumingHelperView.version, scriptVersion: SCRIPT_VERSION,
+      media: diagnosticMedia(currentVideo()), records: diagnosticRecords.map(row => ({ ...row })),
       exportedAt: new Date().toISOString(),
       platform: 'jumingedu',
       runtime: { origin: w.location.origin, transport: transportName },
@@ -2477,32 +2678,8 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     };
   }
 
-  function exportDiagnostic() {
-    let url = null, link = null;
-    try {
-      const blob = new Blob([JSON.stringify(diagnostic(), null, 2)], { type: 'application/json' });
-      url = w.URL.createObjectURL(blob); link = d.createElement('a');
-      link.href = url; link.download = `course-helper-juming-${Date.now()}.json`;
-      d.body.append(link); link.click(); link.remove();
-      const releaseURL = url; w.setTimeout(() => w.URL.revokeObjectURL(releaseURL), 10000);
-      say('已导出举名脱敏诊断日志。', 'success');
-      return true;
-    } catch (error) {
-      try { link?.remove(); if (url) w.URL.revokeObjectURL(url); } catch { /* Best-effort cleanup. */ }
-      console.warn('[课程助手] 举名诊断导出失败', safeLabel(error?.message));
-      say('诊断日志导出失败，请检查浏览器下载权限。', 'warning');
-      return false;
-    }
-  }
-
-  function onDiagnosticHotkey(event) {
-    if (!pageKind(w.location.href) || event.isTrusted !== true || event.repeat || d.visibilityState === 'hidden' ||
-        !event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey ||
-        String(event.key).toLowerCase() !== 'l') return;
-    if (exportDiagnostic()) event.preventDefault();
-  }
-
   function say(value, tone = 'normal') {
+    if (message !== value) recordDiagnosticStatus(diagnosticRecords, value);
     message = value;
     messageTone = tone;
     if (statusEl) {
@@ -3490,9 +3667,6 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     billingPanel.querySelector('[data-retry]').onclick = event => {
       if (event.isTrusted && syncSharedBinding()) void queryExam(!!currentJob, false);
     };
-    billingPanel.querySelector('[data-export-diagnostic]').onclick = event => {
-      if (event.isTrusted) exportDiagnostic();
-    };
     autoArmed = !!verifiedKey; autoUsed = false; stableBatch = ''; submitted = false; submitFailureRetries = 0;
     pendingSubmitHints = null; pendingSubmitKey = '';
     renderToken();
@@ -3508,8 +3682,10 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     panel = d.createElement('section'); panel.id = 'course-helper-dock';
     panel.setAttribute('translate', 'no'); panel.className = 'notranslate';
     panel.innerHTML = jumingHelperView.dockMarkup;
+    diagnosticExport.mount(panel);
     const style = d.createElement('style'); style.textContent = jumingHelperView.dockStyle; panel.prepend(style);
     panel.querySelector('.helper-title').textContent = '举名学习助手';
+    panel.style.minWidth = 'min(208px, calc(100vw - 24px))';
     d.body.append(panel);
     const body = panel.querySelector('.helper-body');
     const toggle = panel.querySelector('[data-dock-toggle]');
@@ -3679,7 +3855,6 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     d.addEventListener('pause', onVideoState, true);
     d.addEventListener('ended', onEnded, true);
     d.addEventListener('change', onExamAnswerChange, true);
-    d.addEventListener('keydown', onDiagnosticHotkey, true);
     d.addEventListener('pointerdown', onTrustedVideoIntent, true);
     d.addEventListener('keydown', onTrustedVideoIntent, true);
     d.addEventListener('freeze', onFreeze);
@@ -3703,7 +3878,7 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     d.removeEventListener('pause', onVideoState, true);
     d.removeEventListener('ended', onEnded, true);
     d.removeEventListener('change', onExamAnswerChange, true);
-    d.removeEventListener('keydown', onDiagnosticHotkey, true);
+    diagnosticExport.destroy();
     d.removeEventListener('pointerdown', onTrustedVideoIntent, true);
     d.removeEventListener('keydown', onTrustedVideoIntent, true);
     d.removeEventListener('visibilitychange', onVisibilityChange, true);
@@ -3744,7 +3919,7 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
 }
 // JUMING ADAPTER END
 
-  const SCRIPT_VERSION = '5.5.56.1094';
+  const SCRIPT_VERSION = '5.5.56.1096';
   // BILLING CORE START — independent of DOM; transport and billing contract unchanged.
   function createBillingClient(fetcher, uuid, now = Date.now) {
     let busy = false;
@@ -4140,33 +4315,14 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     }
   }
   function safeSupportSnapshot() {
-    const video = typeof currentVideo !== 'undefined' ? currentVideo : null;
-    return { version: SCRIPT_VERSION, time: new Date().toISOString(), page: isExamPage() ? 'exam' : document.querySelector('video') ? 'video' : 'other',
+    const video = currentVideo || document.querySelector('video');
+    return { version: SCRIPT_VERSION, time: new Date().toISOString(), page: isExamPage() ? 'exam' : isHelperPage() ? 'video' : 'other',
       paused: typeof manualPaused === 'boolean' ? manualPaused : null,
       licensed: licenseState.verified, remainingSnapshot: licenseState.verified ? licenseState.remaining : null,
       queryPending: billingBusy, latestError: latestSafeError,
       trackingAvailable: !queryJournal.unavailable,
       mediaIssue: typeof courseVideoLoad !== 'undefined' && courseVideoLoad ? describeCourseLoad(courseVideoLoad, video, navigator.onLine).code : null,
-      media: video ? { readyState: video.readyState, networkState: video.networkState, paused: video.paused, ended: video.ended, errorCode: video.error?.code || null } : null };
-  }
-  function exportSupportSnapshot() {
-    let url = null, link = null;
-    try {
-      const snapshot = safeSupportSnapshot();
-      url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: 'text/plain;charset=utf-8' }));
-      link = document.createElement('a');
-      link.href = url;
-      link.download = 'course-helper-diagnostic-v' + SCRIPT_VERSION + '-' + snapshot.time.replace(/[:.]/g, '-') + '.txt';
-      link.hidden = true;
-      document.body.appendChild(link);
-      link.click();
-      const releaseURL = url;
-      setTimeout(() => URL.revokeObjectURL(releaseURL), 10000);
-      billingMessage('已发起脱敏诊断下载，请查看浏览器下载列表；文件不包含Token、登录凭据和题目内容。');
-    } catch {
-      if (url) URL.revokeObjectURL(url);
-      billingMessage('诊断导出未完成，请检查浏览器下载权限后重试。');
-    } finally { link?.remove(); }
+      media: diagnosticMedia(video) };
   }
   // LICENSE MODULE START
   const LICENSE_FORMAT_MESSAGE = '格式错误';
@@ -4614,6 +4770,7 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     helperDock.setAttribute('aria-label', '课程助手控制台');
     helperDock.innerHTML = '<header class="helper-head"><span class="helper-title">学习助手</span><button type="button" data-dock-toggle aria-expanded="true" aria-controls="course-helper-body">收起</button></header><div class="helper-status-slot"></div>'+tokenServiceLinks('helper-payment-links')+'<button type="button" data-dock-license-change>更换 Token</button><div id="course-helper-body" class="helper-body"><div class="helper-billing-slot"></div></div>';
     helperDock.prepend(style);
+    henanDiagnosticExport.mount(helperDock);
     bindTokenServiceLinks(helperDock);
     helperDock.querySelector('[data-dock-license-change]').onclick = changeLicense;
     const toggle = helperDock.querySelector('[data-dock-toggle]');
@@ -4662,7 +4819,7 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     if (billingPanel) { syncBillingPageVisibility(); licenseManager.maybeShowGuide(); maybeAutoQuery(); return; }
     billingPanel = document.createElement('div');
     billingPanel.style.cssText = 'position:fixed;left:12px;top:70px;z-index:2147483647;background:white;color:#222;padding:12px;border:1px solid #bbb;border-radius:8px;width:270px;font:13px/1.6 sans-serif;max-height:70vh;overflow:auto';
-    billingPanel.innerHTML = '<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style="font-size:11px;color:#a36020"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type="button" data-balance>刷新余额</button></div><div data-billing-status style="white-space:pre-wrap;overflow-wrap:anywhere">等待进入考试。</div><details class="helper-advanced" data-exam-retry hidden><summary>重试与说明</summary><div><button type="button" data-retry>原请求重试</button><button type="button" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class="helper-advanced" data-general-details><summary>查询记录与详情</summary><div><button type="button" data-receipt-refresh>核对账务 / 刷新记录</button><button type="button" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style="white-space:pre-wrap;overflow-wrap:anywhere"></div><div><span>v5.5.56</span><button type="button" data-export-diagnostic>导出脱敏诊断</button></div></details>';
+    billingPanel.innerHTML = '<div>授权状态：<strong data-license-state>未授权</strong></div><div>剩余次数：<strong data-license-remaining>—</strong></div><div data-license-note style="font-size:11px;color:#a36020"></div><div>Token：<span data-license-mask>未设置</span></div><div><button type="button" data-balance>刷新余额</button></div><div data-billing-status style="white-space:pre-wrap;overflow-wrap:anywhere">等待进入考试。</div><details class="helper-advanced" data-exam-retry hidden><summary>重试与说明</summary><div><button type="button" data-retry>原请求重试</button><button type="button" data-new>新建收费请求</button></div><small>一道有效答案扣1次。答案不足时暂停，不自动重试。重试缓存丢失可能再次收费；新请求可能重复购买。</small></details><details class="helper-advanced" data-general-details><summary>查询记录与详情</summary><div><button type="button" data-receipt-refresh>核对账务 / 刷新记录</button><button type="button" data-receipt-more hidden>更早记录</button></div><small data-receipt-note></small><div data-receipt-list></div><div data-billing-detail style="white-space:pre-wrap;overflow-wrap:anywhere"></div><div><span>v5.5.56</span></div></details>';
     // Isolate helper controls from the site's delegated exam input handlers.
     for (const name of ['click', 'input', 'change', 'keydown']) billingPanel.addEventListener(name, event => event.stopPropagation());
     billingPanel.querySelector('[data-balance]').onclick = () => runBillingAction('balance');
@@ -4679,7 +4836,6 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
     billingPanel.querySelector('[data-general-details]').prepend(billingPanel.querySelector('[data-general-details] summary'));
     billingPanel.querySelector('[data-receipt-refresh]').onclick = () => refreshReceipts();
     billingPanel.querySelector('[data-receipt-more]').onclick = () => refreshReceipts(true);
-    billingPanel.querySelector('[data-export-diagnostic]').onclick = exportSupportSnapshot;
     const inlineForm = document.createElement('form');
     inlineForm.setAttribute('data-license-inline', '');
     inlineForm.style.marginTop = '8px';
@@ -6077,41 +6233,15 @@ function startJumingAdapter(w, parseHints, createBillingClient, journal, validLi
       records: playbackDiagnosticRecords
     };
   }
-  function keepaliveExportJSON(data) {
-    return JSON.stringify(data, (key, value) => {
-      if (/^(authorization|licenseKey|password|token|accessToken|refreshToken|memberId|coursesId)$/i.test(key)) return '[redacted]';
-      if (typeof value !== 'string') return value;
-      return value
-        .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-        .replace(/\b(token|accessToken|refreshToken|password|memberId|coursesId)\s*[:=]\s*([^\s,;]+)/gi, '$1=[redacted]')
-        .replace(/https?:\/\/[^\s"'<>]+/g, raw => {
-        try { const u = new URL(raw); return u.origin + u.pathname; } catch (_) { return '[address]'; }
-      });
-    }, 2);
-  }
-  function downloadKeepaliveDiagnostic() {
-    let url = null, link = null;
-    try {
-      recordPlaybackDiagnostic('诊断日志导出'); persistKeepaliveRound('导出', true);
-      url = URL.createObjectURL(new Blob([keepaliveExportJSON(keepaliveExportData())], { type: 'text/plain;charset=utf-8' }));
-      link = document.createElement('a'); link.href = url;
-      link.download = 'course-keepalive-' + keepaliveRun.profile + '-' + keepaliveRun.id + '.txt';
-      document.body.appendChild(link); link.click(); link.remove();
-      const releaseURL = url; setTimeout(() => URL.revokeObjectURL(releaseURL), 10000);
-      return true;
-    } catch (error) {
-      try { link?.remove(); if (url) URL.revokeObjectURL(url); } catch (_) {}
-      keepaliveRun.checkpointError = antiFreezeError(error);
-      console.warn('[课程助手] 诊断导出失败', keepaliveRun.checkpointError); return false;
-    }
-  }
-  // 保留按需日志，不增加前台状态面板；只响应真实用户快捷键。
-  document.addEventListener('keydown', event => {
-    if (event.isTrusted !== true || event.repeat || realDocumentHidden() ||
-        !event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey ||
-        String(event.key).toLowerCase() !== 'l') return;
-    if (downloadKeepaliveDiagnostic()) event.preventDefault();
-  }, true);
+  const henanDiagnosticExport = createDiagnosticExporter(window, () => !realDocumentHidden(), () => {
+    recordPlaybackDiagnostic('诊断日志导出');
+    persistKeepaliveRound('导出', true);
+    const support = safeSupportSnapshot();
+    return {
+      filename: 'course-keepalive-' + keepaliveRun.profile + '-' + keepaliveRun.id + '.txt',
+      data: { ...keepaliveExportData(), platform: 'henan_cme', page: support.page, support }
+    };
+  });
 
   function diagnosticStackSource(stack) {
     const frames = String(stack || '').split('\n');
